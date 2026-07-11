@@ -60,6 +60,24 @@ fn midi_allocator_uses_lowest_slot_sustains_and_steals_oldest_voice() {
 }
 
 #[test]
+fn midi_allocator_latches_pitch_and_velocity_after_note_off() {
+    let mut voices = MidiVoiceAllocator::default();
+    voices.handle(MidiMessage::NoteOn {
+        note: 67,
+        velocity: 96,
+    });
+    assert!((voices.pitch().values()[0] - 7.0 / 12.0).abs() < 1e-6);
+    assert!((voices.velocity().values()[0] - 96.0 / 127.0 * 10.0).abs() < 1e-6);
+
+    voices.advance_sample();
+    voices.handle(MidiMessage::NoteOff { note: 67 });
+
+    assert_eq!(voices.gate().values()[0], 0.0);
+    assert!((voices.pitch().values()[0] - 7.0 / 12.0).abs() < 1e-6);
+    assert!((voices.velocity().values()[0] - 96.0 / 127.0 * 10.0).abs() < 1e-6);
+}
+
+#[test]
 fn graph_enforces_input_cardinality_and_rejects_instantaneous_cycles() {
     let mut engine = Engine::new(48_000.0);
     engine

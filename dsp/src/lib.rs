@@ -83,7 +83,7 @@ pub enum MidiMessage {
     Stop,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 struct Voice {
     note: u8,
     velocity: u8,
@@ -91,6 +91,19 @@ struct Voice {
     active: bool,
     held: bool,
     trigger: bool,
+}
+
+impl Default for Voice {
+    fn default() -> Self {
+        Self {
+            note: 60,
+            velocity: 0,
+            age: 0,
+            active: false,
+            held: false,
+            trigger: false,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -192,10 +205,10 @@ impl MidiVoiceAllocator {
     }
 
     pub fn pitch(&self) -> Signal {
-        self.voice_signal(|v| (v.note as f32 - 60.0) / 12.0 + self.pitch_bend / 6.0)
+        self.latched_voice_signal(|v| (v.note as f32 - 60.0) / 12.0 + self.pitch_bend / 6.0)
     }
     pub fn velocity(&self) -> Signal {
-        self.voice_signal(|v| v.velocity as f32 / 127.0 * 10.0)
+        self.latched_voice_signal(|v| v.velocity as f32 / 127.0 * 10.0)
     }
     pub fn gate(&self) -> Signal {
         self.voice_signal(|v| if v.active { 10.0 } else { 0.0 })
@@ -240,6 +253,17 @@ impl MidiVoiceAllocator {
             } else {
                 0.0
             };
+        }
+        signal
+    }
+
+    fn latched_voice_signal(&self, value: impl Fn(&Voice) -> f32) -> Signal {
+        let mut signal = Signal {
+            channels: MAX_VOICES,
+            ..Default::default()
+        };
+        for (index, voice) in self.voices.iter().enumerate() {
+            signal.values[index] = finite(value(voice));
         }
         signal
     }
