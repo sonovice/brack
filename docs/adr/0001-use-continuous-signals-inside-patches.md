@@ -1,0 +1,3 @@
+# Use continuous Signals inside Patches
+
+MIDI is confined to the MIDI Input Module, which translates note input into continuous pitch, velocity, Gate, and Trigger Signals. Gate remains active while a note is held, whereas Trigger emits a short pulse for every note-on, including legato notes. Every Signal has full audio-rate, sample-accurate semantics so it can be used freely for audio or modulation; the engine may optimize constant or block-constant data only when that cannot change the audible result. The Patch therefore uses one signal model rather than separate audio, control, and MIDI event graphs, preserving free modulation between Modules and keeping Cables conceptually uniform.
