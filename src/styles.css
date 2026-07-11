@@ -82,7 +82,7 @@ button:disabled { cursor: not-allowed; opacity: 1; color: var(--muted); }
 .rack-stage { position: absolute; width: 3200px; height: 2000px; transform-origin: 0 0; }
 .cable-canvas { position: absolute; inset: 0; z-index: 4; width: 3200px; height: 2000px; pointer-events: none; }
 .rack-module { position: absolute; z-index: 1; width: 244px; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; background: var(--surface); }
-.rack-module.is-dragging { z-index: 8; box-shadow: 0 3px 8px oklch(0.2 0.015 150 / 0.16); }
+.rack-module.is-dragging { z-index: 3; box-shadow: 0 3px 8px oklch(0.2 0.015 150 / 0.16); }
 .module-header { min-height: 50px; display: flex; align-items: center; justify-content: space-between; padding: 9px 10px 9px 13px; border-top: 5px solid var(--module-color); background: color-mix(in oklch, var(--module-color) 9%, white); touch-action: none; cursor: grab; }
 .module-header:active { cursor: grabbing; }
 .module-header h2 { margin: 0; font-size: 1rem; line-height: 1.2; }

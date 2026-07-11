@@ -8,6 +8,7 @@ const cableColors = ["oklch(0.50 0.14 150)", "oklch(0.60 0.15 55)", "oklch(0.52 
 export function CableCanvas(props: CableCanvasProps) {
   let canvas!: HTMLCanvasElement;
   let observer: ResizeObserver | undefined;
+  let geometryObserver: MutationObserver | undefined;
   let frame = 0;
 
   const draw = () => {
@@ -28,9 +29,17 @@ export function CableCanvas(props: CableCanvasProps) {
     });
   };
 
-  onMount(() => { observer = new ResizeObserver(draw); observer.observe(canvas.parentElement!); window.addEventListener("resize", draw); draw(); });
+  onMount(() => {
+    const stage = canvas.parentElement!;
+    observer = new ResizeObserver(draw);
+    observer.observe(stage);
+    geometryObserver = new MutationObserver(draw);
+    geometryObserver.observe(stage, { attributes: true, attributeFilter: ["style"], subtree: true });
+    window.addEventListener("resize", draw);
+    draw();
+  });
   createEffect(() => { props.patch; props.selectedOutput; queueMicrotask(draw); });
-  onCleanup(() => { observer?.disconnect(); window.removeEventListener("resize", draw); cancelAnimationFrame(frame); });
+  onCleanup(() => { observer?.disconnect(); geometryObserver?.disconnect(); window.removeEventListener("resize", draw); cancelAnimationFrame(frame); });
 
   return <canvas ref={canvas} class="cable-canvas" aria-hidden="true" />;
 }

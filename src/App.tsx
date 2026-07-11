@@ -112,7 +112,17 @@ export default function App() {
 
   function undo() { const next = history.undo(); setPatch(next); if (audioRunning()) audio.loadPatch(next); }
   function redo() { const next = history.redo(); setPatch(next); if (audioRunning()) audio.loadPatch(next); }
-  function zoom(delta: number) { commit((current) => ({ ...current, view: { ...current.view, zoom: Math.min(1.6, Math.max(0.35, current.view.zoom + delta)) } }), false); }
+  function zoom(delta: number, clientX?: number, clientY?: number) {
+    const rect = rackViewport.getBoundingClientRect();
+    const anchorX = (clientX ?? rect.left + rect.width / 2) - rect.left + rackViewport.scrollLeft;
+    const anchorY = (clientY ?? rect.top + rect.height / 2) - rect.top + rackViewport.scrollTop;
+    commit((current) => {
+      const nextZoom = Math.min(1.6, Math.max(0.35, current.view.zoom + delta));
+      const worldX = (anchorX - current.view.x) / current.view.zoom;
+      const worldY = (anchorY - current.view.y) / current.view.zoom;
+      return { ...current, view: { zoom: nextZoom, x: anchorX - worldX * nextZoom, y: anchorY - worldY * nextZoom } };
+    }, false);
+  }
   function panRack(event: PointerEvent) {
     if (event.button !== 1 && event.target !== event.currentTarget) return;
     const stage = event.currentTarget as HTMLElement; const viewport = stage.parentElement!; const origin = { x: event.clientX, y: event.clientY, viewX: patch().view.x, viewY: patch().view.y }; let moved = false;
@@ -149,7 +159,7 @@ export default function App() {
       <ModulePalette onAdd={addModule} />
       <section class="rack-area" aria-label="Rack workspace">
         <div class="rack-toolbar"><span>{patch().modules.length} Modules · {patch().cables.length} Cables</span><div><button onClick={() => zoom(-0.1)} aria-label="Zoom out">−</button><output>{Math.round(patch().view.zoom * 100)}%</output><button onClick={() => zoom(0.1)} aria-label="Zoom in">+</button></div></div>
-        <div ref={rackViewport} class="rack-viewport" onWheel={(event) => { if (event.ctrlKey || event.metaKey) { event.preventDefault(); zoom(event.deltaY > 0 ? -0.08 : 0.08); } }} onDragOver={(event) => { if (event.dataTransfer?.types.includes("application/x-rack-module")) event.preventDefault(); }} onDrop={(event) => { const type = event.dataTransfer?.getData("application/x-rack-module") as ModuleType; if (type) addModule(type, event.clientX, event.clientY); }}>
+        <div ref={rackViewport} class="rack-viewport" onWheel={(event) => { if (event.ctrlKey || event.metaKey) { event.preventDefault(); zoom(event.deltaY > 0 ? -0.08 : 0.08, event.clientX, event.clientY); } }} onDragOver={(event) => { if (event.dataTransfer?.types.includes("application/x-rack-module")) event.preventDefault(); }} onDrop={(event) => { const type = event.dataTransfer?.getData("application/x-rack-module") as ModuleType; if (type) addModule(type, event.clientX, event.clientY); }}>
           <div class="rack-stage" style={{ transform: `translate(${patch().view.x}px, ${patch().view.y}px) scale(${patch().view.zoom})` }} onPointerDown={panRack} onClick={(event) => { if (event.target === event.currentTarget) setSelectedOutput(undefined); }}>
             <CableCanvas patch={patch()} selectedOutput={selectedOutput()} />
             <For each={patch().modules}>{(module) => <ModulePanel module={module} connectedInputs={connectedInputs()} selectedOutput={selectedOutput()} midiDevices={midiDevices()} scope={scopes()[module.id] ?? emptyScope} isValidInput={isValidInput} onPort={port} onMove={move} onParameter={parameter} onRemove={remove} onMidi={midi} onMidiDevice={midiDevice} onCableDragStart={cableDragStart} />}</For>

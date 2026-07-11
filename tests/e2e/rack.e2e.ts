@@ -115,6 +115,45 @@ test("draws Cables above Modules and reconnects valid Module Ports", async ({ pa
   await expect(page.getByText("6 Modules · 7 Cables")).toBeVisible();
 });
 
+test("keeps the world point under the cursor fixed while zooming", async ({ page }) => {
+  const viewport = page.locator(".rack-viewport");
+  const viewportBox = await viewport.boundingBox();
+  expect(viewportBox).toBeTruthy();
+  await page.mouse.move(viewportBox!.x + viewportBox!.width - 80, viewportBox!.y + viewportBox!.height - 80);
+  await page.mouse.down();
+  await page.mouse.move(viewportBox!.x + viewportBox!.width - 140, viewportBox!.y + viewportBox!.height - 120, { steps: 4 });
+  await page.mouse.up();
+  const jack = page.getByRole("button", { name: "VCO out output" }).locator(".port-jack");
+  const before = await jack.boundingBox();
+  expect(before).toBeTruthy();
+  const cursor = { x: before!.x + before!.width / 2, y: before!.y + before!.height / 2 };
+  await viewport.evaluate((element, point) => {
+    element.dispatchEvent(new WheelEvent("wheel", { bubbles: true, cancelable: true, ctrlKey: true, clientX: point.x, clientY: point.y, deltaY: -100 }));
+  }, cursor);
+  await page.waitForTimeout(50);
+  const after = await jack.boundingBox();
+  expect(after).toBeTruthy();
+  expect(Math.abs(after!.x + after!.width / 2 - cursor.x)).toBeLessThan(1);
+  expect(Math.abs(after!.y + after!.height / 2 - cursor.y)).toBeLessThan(1);
+});
+
+test("redraws connected Cables before a Module drag is released", async ({ page }) => {
+  const canvas = page.locator(".cable-canvas");
+  const header = page.locator(".module-screen-keyboard .module-header");
+  const box = await header.boundingBox();
+  expect(box).toBeTruthy();
+  const before = await canvas.evaluate((element: HTMLCanvasElement) => element.toDataURL());
+  await page.mouse.move(box!.x + 40, box!.y + 20);
+  await page.mouse.down();
+  await page.mouse.move(box!.x + 100, box!.y + 70, { steps: 6 });
+  await page.waitForTimeout(50);
+  const during = await canvas.evaluate((element: HTMLCanvasElement) => element.toDataURL());
+  await expect(header.locator("..")).toHaveCSS("z-index", "3");
+  await expect(canvas).toHaveCSS("z-index", "4");
+  await page.mouse.up();
+  expect(during).not.toBe(before);
+});
+
 test("renders independent free-running and triggered Scope data from the AudioWorklet", async ({ page }) => {
   await importPatch(page, patchFile("Scope Reference", [
     module("vco", "vco", 40, 40), module("lfo", "lfo", 40, 440),
