@@ -19,6 +19,8 @@ describe("Patch exchange format", () => {
     expect(result.patch.modules[0]).toMatchObject({ id: "future", type: "missing", missingType: "quantum-resonator" });
     expect(result.patch.modules[0].parameters.flux).toBe(0.8);
     expect(result.diagnostics[0]).toContain("quantum-resonator");
+    const secondLoad = parsePatch(serializePatch(result.patch));
+    expect(secondLoad.patch.modules[0]).toMatchObject({ type: "missing", missingType: "quantum-resonator" });
   });
 
   it("rejects a second Cable at an occupied input and an instantaneous cycle", () => {

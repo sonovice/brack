@@ -11,9 +11,10 @@
     "build": "bun run build:wasm && vite build",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
+    "test:e2e": "playwright test",
     "test:watch": "vitest",
     "test:visible": "bash scripts/visible-test.sh",
-    "check": "bun run typecheck && bun test && cargo test --workspace && bun run build",
+    "check": "bun run typecheck && bun test && cargo test --workspace && bun run build && bun run test:e2e",
     "bench:dsp": "cargo test -p rack-dsp --release --test performance -- --nocapture"
   },
   "dependencies": {
@@ -23,6 +24,7 @@
   },
   "devDependencies": {
     "@solidjs/testing-library": "^0.8.10",
+    "@playwright/test": "^1.54.1",
     "@testing-library/jest-dom": "^6.6.3",
     "@vitejs/plugin-basic-ssl": "^2.1.0",
     "jsdom": "^26.1.0",

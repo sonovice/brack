@@ -354,6 +354,7 @@ struct ModuleState {
     secondary: [f32; MAX_VOICES],
     envelope: [f32; MAX_VOICES],
     gate: [bool; MAX_VOICES],
+    stage: [u8; MAX_VOICES],
     delay: Signal,
     noise: u64,
 }
@@ -384,6 +385,11 @@ pub struct Engine {
     muted: bool,
     peak: f32,
     cpu_load: f32,
+    dc_input: [f32; 2],
+    dc_output: [f32; 2],
+    scope_a: [f32; 128],
+    scope_b: [f32; 128],
+    scope_cursor: usize,
 }
 
 impl Engine {
@@ -399,6 +405,11 @@ impl Engine {
             muted: false,
             peak: 0.0,
             cpu_load: 0.0,
+            dc_input: [0.0; 2],
+            dc_output: [0.0; 2],
+            scope_a: [0.0; 128],
+            scope_b: [0.0; 128],
+            scope_cursor: 0,
         }
     }
 
@@ -510,6 +521,7 @@ impl Engine {
         self.apply_commands();
         self.peak = 0.0;
         for frame in 0..left.len().min(right.len()) {
+            self.scope_cursor = frame.min(127);
             let mut output_left = 0.0;
             let mut output_right = 0.0;
             for position in 0..self.order.len() {
@@ -519,11 +531,15 @@ impl Engine {
                     let l = self.input(index, "left");
                     let r = self.input(index, "right");
                     let gain = param(&self.modules[index].spec, "gain").clamp(0.0, 2.0);
-                    output_left += l.value_for_voice(0, 1) / 5.0 * gain;
+                    let module_muted = param(&self.modules[index].spec, "mute") >= 0.5;
+                    if module_muted {
+                        continue;
+                    }
+                    output_left += sum_signal(l) / 5.0 * gain;
                     output_right += if self.has_input(index, "right") {
-                        r.value_for_voice(0, 1) / 5.0 * gain
+                        sum_signal(r) / 5.0 * gain
                     } else {
-                        l.value_for_voice(0, 1) / 5.0 * gain
+                        sum_signal(l) / 5.0 * gain
                     };
                 }
             }
@@ -531,8 +547,13 @@ impl Engine {
                 output_left = 0.0;
                 output_right = 0.0;
             }
-            left[frame] = limiter(dc_block(finite(output_left)));
-            right[frame] = limiter(dc_block(finite(output_right)));
+            let filtered_left = finite(output_left) - self.dc_input[0] + 0.995 * self.dc_output[0];
+            let filtered_right =
+                finite(output_right) - self.dc_input[1] + 0.995 * self.dc_output[1];
+            self.dc_input = [finite(output_left), finite(output_right)];
+            self.dc_output = [finite(filtered_left), finite(filtered_right)];
+            left[frame] = limiter(filtered_left);
+            right[frame] = limiter(filtered_right);
             self.peak = self.peak.max(left[frame].abs()).max(right[frame].abs());
             for allocator in self.midi.values_mut() {
                 allocator.advance_sample();
@@ -602,30 +623,53 @@ impl Engine {
                 self.set_output(index, "out", output);
             }
             ModuleKind::Arpeggiator => self.render_arpeggiator(index),
-            ModuleKind::Scope | ModuleKind::AudioOutput | ModuleKind::Missing => {}
+            ModuleKind::Scope => {
+                let a = self.input(index, "a").value_for_voice(0, 1);
+                let b = self.input(index, "b").value_for_voice(0, 1);
+                self.scope_a[self.scope_cursor] = a;
+                self.scope_b[self.scope_cursor] = b;
+            }
+            ModuleKind::AudioOutput | ModuleKind::Missing => {}
         }
     }
 
     fn render_vco(&mut self, index: usize) {
         let pitch = self.input(index, "pitch");
         let fm = self.input(index, "fm");
-        let voices = pitch.channels().max(fm.channels());
+        let pulse_cv = self.input(index, "pulse-width");
+        let sync = self.input(index, "sync");
+        let voices = pitch
+            .channels()
+            .max(fm.channels())
+            .max(pulse_cv.channels())
+            .max(sync.channels());
         let frequency = param(&self.modules[index].spec, "frequency");
         let shape = param(&self.modules[index].spec, "shape") as i32;
-        let pulse_width = param(&self.modules[index].spec, "pulse-width").clamp(0.02, 0.98);
+        let fm_amount = param(&self.modules[index].spec, "fm-amount").clamp(-1.0, 1.0);
+        let pulse_width = param(&self.modules[index].spec, "pulse-width");
+        let pulse_amount = param(&self.modules[index].spec, "pulse-width-amount").clamp(-0.2, 0.2);
         let mut output = Signal::default();
         for voice in 0..voices {
             let hz = (frequency
                 * 2.0_f32.powf(
-                    pitch.value_for_voice(voice, voices) + fm.value_for_voice(voice, voices) * 0.2,
+                    pitch.value_for_voice(voice, voices)
+                        + fm.value_for_voice(voice, voices) * fm_amount,
                 ))
             .clamp(0.01, self.sample_rate * 0.45);
+            let sync_active = sync.value_for_voice(voice, voices) >= 5.0;
+            if sync_active && !self.modules[index].state.gate[voice] {
+                self.modules[index].state.phase[voice] = 0.0;
+            }
+            self.modules[index].state.gate[voice] = sync_active;
             let phase = self.modules[index].state.phase[voice];
+            let voice_pulse_width = (pulse_width
+                + pulse_cv.value_for_voice(voice, voices) * pulse_amount)
+                .clamp(0.02, 0.98);
             let value = match shape {
                 1 => 4.0 * (phase - 0.5).abs() - 1.0,
                 2 => phase * 2.0 - 1.0,
                 3 => {
-                    if phase < pulse_width {
+                    if phase < voice_pulse_width {
                         1.0
                     } else {
                         -1.0
@@ -679,21 +723,38 @@ impl Engine {
         for voice in 0..voices {
             let active = gate.value_for_voice(voice, voices) >= 5.0;
             let retrigger = trigger.value_for_voice(voice, voices) >= 5.0;
-            if retrigger && !self.modules[index].state.gate[voice] {
+            if retrigger || (active && !self.modules[index].state.gate[voice]) {
                 self.modules[index].state.envelope[voice] = 0.0;
+                self.modules[index].state.stage[voice] = 1;
+            }
+            if !active && self.modules[index].state.gate[voice] {
+                self.modules[index].state.stage[voice] = 4;
             }
             let mut env = self.modules[index].state.envelope[voice];
-            if active {
-                if env < 9.99 {
+            match self.modules[index].state.stage[voice] {
+                1 => {
                     env = (env + attack).min(10.0);
-                } else {
-                    env += (sustain - env) * decay;
+                    if env >= 10.0 {
+                        self.modules[index].state.stage[voice] = 2;
+                    }
                 }
-            } else {
-                env = (env - release).max(0.0);
+                2 => {
+                    env = (env - decay).max(sustain);
+                    if env <= sustain {
+                        self.modules[index].state.stage[voice] = 3;
+                    }
+                }
+                3 => env = sustain,
+                4 => {
+                    env = (env - release).max(0.0);
+                    if env <= 0.0 {
+                        self.modules[index].state.stage[voice] = 0;
+                    }
+                }
+                _ => env = 0.0,
             }
             self.modules[index].state.envelope[voice] = env;
-            self.modules[index].state.gate[voice] = active || retrigger;
+            self.modules[index].state.gate[voice] = active;
             output.set(voice, env);
         }
         self.set_output(index, "out", output);
@@ -817,21 +878,25 @@ impl Engine {
         let mut output = Signal::default();
         for voice in 0..input.channels() {
             let x = input.value_for_voice(voice, input.channels());
-            let alpha = (TAU
-                * param(&self.modules[index].spec, "mid-frequency").clamp(20.0, 20_000.0)
+            let mid_frequency = param(&self.modules[index].spec, "mid-frequency")
+                .clamp(80.0, self.sample_rate * 0.4);
+            let low_alpha = (TAU * (mid_frequency * 0.25) / self.sample_rate).min(1.0);
+            let high_alpha = (TAU * (mid_frequency * 4.0).min(self.sample_rate * 0.45)
                 / self.sample_rate)
                 .min(1.0);
             self.modules[index].state.phase[voice] +=
-                alpha * (x - self.modules[index].state.phase[voice]);
+                low_alpha * (x - self.modules[index].state.phase[voice]);
+            self.modules[index].state.secondary[voice] +=
+                high_alpha * (x - self.modules[index].state.secondary[voice]);
             let low = self.modules[index].state.phase[voice];
-            let high = x - low;
+            let high = x - self.modules[index].state.secondary[voice];
+            let mid = self.modules[index].state.secondary[voice] - low;
             let low_gain = db_gain(param(&self.modules[index].spec, "low-gain"));
             let high_gain = db_gain(param(&self.modules[index].spec, "high-gain"));
-            let mid_gain = db_gain(param(&self.modules[index].spec, "mid-gain"));
-            output.set(
-                voice,
-                low * low_gain + high * high_gain + (x - low - high) * mid_gain,
-            );
+            let q = param(&self.modules[index].spec, "q").clamp(0.1, 10.0);
+            let mid_gain =
+                1.0 + (db_gain(param(&self.modules[index].spec, "mid-gain")) - 1.0) * q.sqrt();
+            output.set(voice, low * low_gain + mid * mid_gain + high * high_gain);
         }
         self.set_output(index, "out", output);
     }
@@ -845,10 +910,8 @@ impl Engine {
         let mut output = Signal::default();
         for voice in 0..input.channels() {
             let dry = input.value_for_voice(voice, input.channels());
-            let wet = ((dry + symmetry) / 5.0 * drive.max(0.01))
-                .tanh()
-                .powf(curve)
-                * 5.0;
+            let shaped = ((dry + symmetry) / 5.0 * drive.max(0.01)).tanh();
+            let wet = shaped.signum() * shaped.abs().powf(curve) * 5.0;
             output.set(voice, dry * (1.0 - mix) + wet * mix);
         }
         self.set_output(index, "out", output);
@@ -871,25 +934,73 @@ impl Engine {
     fn render_arpeggiator(&mut self, index: usize) {
         let pitches = self.input(index, "pitch");
         let gates = self.input(index, "gate");
+        let external_clock = self.has_input(index, "clock");
         let clock = self.input(index, "clock").value_for_voice(0, 1) >= 5.0;
         let previous = self.modules[index].state.gate[0];
+        let mut internal_tick = false;
+        if !external_clock {
+            let phase = self.modules[index].state.phase[0];
+            let next = (phase
+                + param(&self.modules[index].spec, "rate").clamp(0.25, 20.0) / self.sample_rate)
+                .fract();
+            internal_tick = next < phase;
+            self.modules[index].state.phase[0] = next;
+        }
+        let tick = if external_clock {
+            clock && !previous
+        } else {
+            internal_tick
+        };
+        let reset = self.input(index, "reset").value_for_voice(0, 1) >= 5.0;
+        if reset {
+            self.modules[index].state.secondary[0] = 0.0;
+        }
         let mut active_count = 0usize;
         for voice in 0..gates.channels() {
             if gates.value_for_voice(voice, gates.channels()) >= 5.0 {
                 active_count += 1;
             }
         }
-        if clock && !previous && active_count > 0 {
+        let octaves = param(&self.modules[index].spec, "octaves")
+            .round()
+            .clamp(1.0, 4.0) as usize;
+        let total = active_count.saturating_mul(octaves).max(1);
+        if tick && active_count > 0 {
             self.modules[index].state.secondary[0] =
-                (self.modules[index].state.secondary[0] + 1.0) % active_count as f32;
+                (self.modules[index].state.secondary[0] + 1.0) % total as f32;
         }
         self.modules[index].state.gate[0] = clock;
-        let sequence_slot = self.modules[index].state.secondary[0] as usize % active_count.max(1);
+        let step = self.modules[index].state.secondary[0] as usize;
+        let mode = param(&self.modules[index].spec, "mode").round() as usize;
+        let sequence_slot = match mode {
+            1 => total - 1 - step % total,
+            2 if total > 1 => {
+                let length = total * 2 - 2;
+                let position = step % length;
+                if position < total {
+                    position
+                } else {
+                    length - position
+                }
+            }
+            3 => {
+                if tick {
+                    let state = &mut self.modules[index].state.noise;
+                    *state ^= *state << 13;
+                    *state ^= *state >> 7;
+                    *state ^= *state << 17;
+                }
+                self.modules[index].state.noise as usize % total
+            }
+            _ => step % total,
+        };
+        let voice_position = sequence_slot % active_count.max(1);
+        let octave = sequence_slot / active_count.max(1);
         let mut seen = 0usize;
         let mut slot = 0usize;
         for voice in 0..gates.channels() {
             if gates.value_for_voice(voice, gates.channels()) >= 5.0 {
-                if seen == sequence_slot {
+                if seen == voice_position {
                     slot = voice;
                     break;
                 }
@@ -902,22 +1013,33 @@ impl Engine {
         self.set_output(
             index,
             "pitch",
-            Signal::from_values(&[pitches.value_for_voice(slot, pitches.channels())]),
+            Signal::from_values(&[
+                pitches.value_for_voice(slot, pitches.channels()) + octave as f32
+            ]),
         );
         self.set_output(index, "velocity", Signal::from_values(&[velocity]));
         self.set_output(
             index,
             "gate",
-            Signal::from_values(&[if gates.value_for_voice(slot, gates.channels()) >= 5.0 {
-                10.0
-            } else {
-                0.0
-            }]),
+            Signal::from_values(&[
+                if active_count > 0
+                    && if external_clock {
+                        clock
+                    } else {
+                        self.modules[index].state.phase[0]
+                            < param(&self.modules[index].spec, "gate-length").clamp(0.05, 0.95)
+                    }
+                {
+                    10.0
+                } else {
+                    0.0
+                },
+            ]),
         );
         self.set_output(
             index,
             "trigger",
-            Signal::from_values(&[if clock && !previous { 10.0 } else { 0.0 }]),
+            Signal::from_values(&[if tick { 10.0 } else { 0.0 }]),
         );
     }
 
@@ -1089,19 +1211,24 @@ impl WasmEngine {
         self.inner.set_muted(muted);
     }
     pub fn midi(&mut self, module: &str, status: u8, data1: u8, data2: u8) -> Result<(), JsValue> {
-        let message = match status & 0xf0 {
-            0x90 if data2 > 0 => MidiMessage::NoteOn {
-                note: data1,
-                velocity: data2,
+        let message = match status {
+            0xf8 => MidiMessage::Clock,
+            0xfa => MidiMessage::Start,
+            0xfc => MidiMessage::Stop,
+            _ => match status & 0xf0 {
+                0x90 if data2 > 0 => MidiMessage::NoteOn {
+                    note: data1,
+                    velocity: data2,
+                },
+                0x80 | 0x90 => MidiMessage::NoteOff { note: data1 },
+                0xb0 if data1 == 64 => MidiMessage::Sustain(data2 >= 64),
+                0xb0 if data1 == 1 => MidiMessage::ModWheel(data2),
+                0xd0 => MidiMessage::ChannelPressure(data1),
+                0xe0 => MidiMessage::PitchBend(
+                    (((data2 as u16) << 7 | data1 as u16) as f32 - 8192.0) / 8192.0,
+                ),
+                _ => return Ok(()),
             },
-            0x80 | 0x90 => MidiMessage::NoteOff { note: data1 },
-            0xb0 if data1 == 64 => MidiMessage::Sustain(data2 >= 64),
-            0xb0 if data1 == 1 => MidiMessage::ModWheel(data2),
-            0xd0 => MidiMessage::ChannelPressure(data1),
-            0xe0 => MidiMessage::PitchBend(
-                (((data2 as u16) << 7 | data1 as u16) as f32 - 8192.0) / 8192.0,
-            ),
-            _ => return Ok(()),
         };
         self.inner.midi(module, message).map_err(graph_js)
     }
@@ -1115,6 +1242,12 @@ impl WasmEngine {
 
     pub fn right_ptr(&self) -> *const f32 {
         self.right.as_ptr()
+    }
+    pub fn scope_a_ptr(&self) -> *const f32 {
+        self.inner.scope_a.as_ptr()
+    }
+    pub fn scope_b_ptr(&self) -> *const f32 {
+        self.inner.scope_b.as_ptr()
     }
     pub fn peak(&self) -> f32 {
         self.inner.peak()
@@ -1133,8 +1266,8 @@ fn finite(value: f32) -> f32 {
 fn limiter(value: f32) -> f32 {
     value.clamp(-1.0, 1.0).tanh()
 }
-fn dc_block(value: f32) -> f32 {
-    if value.abs() < 1e-20 { 0.0 } else { value }
+fn sum_signal(signal: Signal) -> f32 {
+    signal.values().iter().copied().sum::<f32>() / (signal.channels() as f32).sqrt()
 }
 fn seconds_step(seconds: f32, sample_rate: f32) -> f32 {
     10.0 / (seconds.max(0.001) * sample_rate)
@@ -1158,7 +1291,13 @@ fn param(spec: &ModuleSpec, name: &str) -> f32 {
 
 fn defaults(kind: &ModuleKind) -> HashMap<String, f32> {
     let values: &[(&str, f32)] = match kind {
-        ModuleKind::Vco => &[("frequency", 440.0), ("shape", 0.0), ("pulse-width", 0.5)],
+        ModuleKind::Vco => &[
+            ("frequency", 261.626),
+            ("shape", 0.0),
+            ("fm-amount", 0.2),
+            ("pulse-width", 0.5),
+            ("pulse-width-amount", 0.1),
+        ],
         ModuleKind::Noise => &[("color", 0.0), ("voices", 1.0)],
         ModuleKind::Adsr => &[
             ("attack", 0.01),
@@ -1296,5 +1435,84 @@ mod tests {
     fn limiter_never_emits_non_finite_values() {
         assert_eq!(finite(f32::NAN), 0.0);
         assert!(limiter(f32::MAX).is_finite());
+    }
+
+    #[test]
+    fn adsr_reaches_and_holds_its_sustain_stage() {
+        let mut engine = Engine::new(48_000.0);
+        engine
+            .add_module(ModuleSpec::new("keys", ModuleKind::ScreenKeyboard))
+            .unwrap();
+        let mut envelope = ModuleSpec::new("env", ModuleKind::Adsr);
+        envelope.parameters.insert("attack".into(), 0.005);
+        envelope.parameters.insert("decay".into(), 0.05);
+        envelope.parameters.insert("sustain".into(), 0.4);
+        engine.add_module(envelope).unwrap();
+        engine
+            .connect(Cable::new("keys", "gate", "env", "gate"))
+            .unwrap();
+        engine
+            .connect(Cable::new("keys", "trigger", "env", "trigger"))
+            .unwrap();
+        engine
+            .midi(
+                "keys",
+                MidiMessage::NoteOn {
+                    note: 60,
+                    velocity: 100,
+                },
+            )
+            .unwrap();
+        for _ in 0..120 {
+            engine.render_quantum(128);
+        }
+        let env = engine.modules[engine.index["env"]].outputs["out"].values()[0];
+        assert!(
+            (env - 4.0).abs() < 0.02,
+            "expected sustain near 4 V, got {env}"
+        );
+    }
+
+    #[test]
+    fn arpeggiator_advances_on_its_internal_clock() {
+        let mut engine = Engine::new(48_000.0);
+        engine
+            .add_module(ModuleSpec::new("keys", ModuleKind::ScreenKeyboard))
+            .unwrap();
+        let mut arpeggiator = ModuleSpec::new("arp", ModuleKind::Arpeggiator);
+        arpeggiator.parameters.insert("rate".into(), 20.0);
+        engine.add_module(arpeggiator).unwrap();
+        engine
+            .connect(Cable::new("keys", "pitch", "arp", "pitch"))
+            .unwrap();
+        engine
+            .connect(Cable::new("keys", "velocity", "arp", "velocity"))
+            .unwrap();
+        engine
+            .connect(Cable::new("keys", "gate", "arp", "gate"))
+            .unwrap();
+        engine
+            .midi(
+                "keys",
+                MidiMessage::NoteOn {
+                    note: 60,
+                    velocity: 100,
+                },
+            )
+            .unwrap();
+        engine
+            .midi(
+                "keys",
+                MidiMessage::NoteOn {
+                    note: 64,
+                    velocity: 100,
+                },
+            )
+            .unwrap();
+        for _ in 0..24 {
+            engine.render_quantum(128);
+        }
+        let step = engine.modules[engine.index["arp"]].state.secondary[0];
+        assert!(step > 0.0, "internal clock did not advance the Arpeggiator");
     }
 }

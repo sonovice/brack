@@ -14,6 +14,8 @@ class RackProcessor extends AudioWorkletProcessor {
   private wasm?: InitOutput;
   private left?: Float32Array;
   private right?: Float32Array;
+  private scopeA?: Float32Array;
+  private scopeB?: Float32Array;
   private quanta = 0;
 
   constructor(options?: { processorOptions?: { wasmModule?: WebAssembly.Module } }) {
@@ -49,7 +51,10 @@ class RackProcessor extends AudioWorkletProcessor {
     this.engine.render_quantum();
     left.set(this.left!);
     right.set(this.right!);
-    if (++this.quanta % 12 === 0) this.port.postMessage({ type: "meter", peak: this.engine.peak(), cpuLoad: this.engine.cpu_load() });
+    if (++this.quanta % 12 === 0) {
+      this.port.postMessage({ type: "meter", peak: this.engine.peak(), cpuLoad: this.engine.cpu_load() });
+      this.port.postMessage({ type: "scope", a: this.scopeA, b: this.scopeB });
+    }
     return true;
   }
 
@@ -57,6 +62,8 @@ class RackProcessor extends AudioWorkletProcessor {
     if (!this.engine || !this.wasm) return;
     this.left = new Float32Array(this.wasm.memory.buffer, this.engine.left_ptr(), 128);
     this.right = new Float32Array(this.wasm.memory.buffer, this.engine.right_ptr(), 128);
+    this.scopeA = new Float32Array(this.wasm.memory.buffer, this.engine.scope_a_ptr(), 128);
+    this.scopeB = new Float32Array(this.wasm.memory.buffer, this.engine.scope_b_ptr(), 128);
   }
 }
 

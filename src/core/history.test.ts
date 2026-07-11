@@ -10,7 +10,7 @@ describe("Patch history", () => {
     expect(history.current.modules.find((module) => module.id === "oscillator")?.parameters.frequency).toBe(220);
     history.undo();
     expect(history.current.name).toBe("Acid Study");
-    expect(history.current.modules.find((module) => module.id === "oscillator")?.parameters.frequency).toBe(440);
+    expect(history.current.modules.find((module) => module.id === "oscillator")?.parameters.frequency).toBeCloseTo(261.626, 3);
     history.undo();
     expect(history.current.name).toBe("New Patch");
     history.redo();

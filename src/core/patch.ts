@@ -9,6 +9,7 @@ export interface RackModule {
   x: number;
   y: number;
   parameters: Record<string, number>;
+  settings?: { midiDevice?: string };
   missingType?: string;
 }
 
@@ -32,7 +33,7 @@ export interface Patch {
 
 export interface PatchResult { patch: Patch; diagnostics: string[] }
 
-const module = (id: string, type: ModuleType, x: number, y: number): RackModule => ({ id, type, version: 1, x, y, parameters: defaultParameters(type) });
+const module = (id: string, type: ModuleType, x: number, y: number): RackModule => ({ id, type, version: 1, x, y, parameters: defaultParameters(type), settings: type === "midi-input" ? {} : undefined });
 
 export function createDefaultPatch(): Patch {
   const timestamp = new Date(0).toISOString();
@@ -42,7 +43,7 @@ export function createDefaultPatch(): Patch {
     modules: [
       module("keyboard", "screen-keyboard", 80, 100),
       module("oscillator", "vco", 390, 70),
-      module("envelope", "adsr", 390, 380),
+      module("envelope", "adsr", 80, 570),
       module("filter", "multimode-filter", 700, 70),
       module("amplifier", "vca", 1010, 70),
       module("output", "audio-output", 1300, 70),
@@ -70,7 +71,8 @@ export function cable(sourceModule: string, sourcePort: string, targetModule: st
 }
 
 export function serializePatch(patch: Patch): string {
-  return `${JSON.stringify({ ...patch, metadata: { ...patch.metadata, updatedAt: new Date(0).toISOString() } }, null, 2)}\n`;
+  const modules = patch.modules.map((module) => module.type === "missing" && module.missingType ? { ...module, type: module.missingType, missingType: undefined } : module);
+  return `${JSON.stringify({ ...patch, modules, metadata: { ...patch.metadata, updatedAt: new Date(0).toISOString() } }, null, 2)}\n`;
 }
 
 export function parsePatch(source: string): PatchResult {
@@ -86,11 +88,12 @@ export function parsePatch(source: string): PatchResult {
     if (!value || typeof value !== "object") throw new Error(`Module ${index + 1} is not an object.`);
     const item = value as Record<string, unknown>;
     if (typeof item.id !== "string" || typeof item.type !== "string") throw new Error(`Module ${index + 1} needs string id and type fields.`);
-    const originalType = item.type;
+    const originalType = item.type === "missing" && typeof item.missingType === "string" ? item.missingType : item.type;
     const type = knownModuleTypes.has(originalType) ? originalType as ModuleType : "missing";
     if (type === "missing" && originalType !== "missing") diagnostics.push(`Unknown Module type “${originalType}” was preserved as a placeholder.`);
     const parameters = (item.parameters ?? item.params ?? {}) as Record<string, unknown>;
-    return { id: item.id, type, missingType: type === "missing" ? originalType : undefined, version: typeof item.version === "number" ? item.version : 1, x: number(item.x, 0), y: number(item.y, 0), parameters: { ...defaultParameters(type), ...Object.fromEntries(Object.entries(parameters).filter((entry): entry is [string, number] => typeof entry[1] === "number" && Number.isFinite(entry[1]))) } };
+    const settings = item.settings && typeof item.settings === "object" ? item.settings as Record<string, unknown> : {};
+    return { id: item.id, type, missingType: type === "missing" ? originalType : undefined, version: typeof item.version === "number" ? item.version : 1, x: number(item.x, 0), y: number(item.y, 0), parameters: { ...defaultParameters(type), ...Object.fromEntries(Object.entries(parameters).filter((entry): entry is [string, number] => typeof entry[1] === "number" && Number.isFinite(entry[1]))) }, settings: type === "midi-input" ? { midiDevice: string(settings.midiDevice) || undefined } : undefined };
   });
   const moduleIds = new Set(modules.map(({ id }) => id));
   const cables = object.cables.flatMap((value, index): Cable[] => {
@@ -128,4 +131,3 @@ const number = (value: unknown, fallback: number): number => typeof value === "n
 const string = (value: unknown): string => typeof value === "string" ? value : "";
 const normalizeView = (value: unknown): Patch["view"] => { const view = value && typeof value === "object" ? value as Record<string, unknown> : {}; return { x: number(view.x, 20), y: number(view.y, 20), zoom: number(view.zoom, 1) }; };
 const normalizeMetadata = (value: unknown, now: string): Patch["metadata"] => { const metadata = value && typeof value === "object" ? value as Record<string, unknown> : {}; return { createdAt: string(metadata.createdAt) || now, updatedAt: string(metadata.updatedAt) || now, author: string(metadata.author) || undefined }; };
-

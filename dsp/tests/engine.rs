@@ -112,7 +112,7 @@ fn parameter_commands_are_applied_atomically_at_quantum_boundaries() {
         .add_module(ModuleSpec::new("osc", ModuleKind::Vco))
         .unwrap();
     engine.queue_parameter("osc", "frequency", 880.0).unwrap();
-    assert_eq!(engine.parameter("osc", "frequency"), Some(440.0));
+    assert_eq!(engine.parameter("osc", "frequency"), Some(261.626));
     engine.render_quantum(128);
     assert_eq!(engine.parameter("osc", "frequency"), Some(880.0));
 }

@@ -1,5 +1,5 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
-import { AudioEngine, type AudioMetrics } from "./audio/AudioEngine";
+import { AudioEngine, type AudioMetrics, type MidiDevice } from "./audio/AudioEngine";
 import { CableCanvas } from "./components/CableCanvas";
 import { ModulePalette } from "./components/ModulePalette";
 import { ModulePanel } from "./components/ModulePanel";
@@ -17,6 +17,8 @@ export default function App() {
   const [audioRunning, setAudioRunning] = createSignal(false);
   const [muted, setMuted] = createSignal(false);
   const [metrics, setMetrics] = createSignal<AudioMetrics>({ peak: 0, cpuLoad: 0 });
+  const [scope, setScope] = createSignal({ a: new Float32Array(128), b: new Float32Array(128) });
+  const [midiDevices, setMidiDevices] = createSignal<MidiDevice[]>([]);
   const [diagnostics, setDiagnostics] = createSignal<string[]>([]);
   const [saved, setSaved] = createSignal(true);
   let autosaveTimer: number | undefined;
@@ -24,6 +26,8 @@ export default function App() {
   let rackViewport!: HTMLDivElement;
 
   audio.onMetrics = setMetrics;
+  audio.onScope = (a, b) => setScope({ a: new Float32Array(a), b: new Float32Array(b) });
+  audio.onMidiDevices = setMidiDevices;
   audio.onError = (message) => setDiagnostics((current) => [message, ...current].slice(0, 4));
   const connectedInputs = createMemo(() => new Set(patch().cables.map(({ targetModule, targetPort }) => `${targetModule}:${targetPort}`)));
   const commit = (change: (current: Patch) => Patch, structural = true) => {
@@ -77,6 +81,15 @@ export default function App() {
   function move(module: RackModule, x: number, y: number) { commit((current) => ({ ...current, modules: current.modules.map((item) => item.id === module.id ? { ...item, x, y } : item) }), false); }
   function remove(module: RackModule) { commit((current) => ({ ...current, modules: current.modules.filter(({ id }) => id !== module.id), cables: current.cables.filter(({ sourceModule, targetModule }) => sourceModule !== module.id && targetModule !== module.id) })); }
   function midi(module: RackModule, status: number, data1: number, data2: number) { audio.midi(module.id, status, data1, data2); }
+  function midiDevice(module: RackModule, device: string) { commit((current) => ({ ...current, modules: current.modules.map((item) => item.id === module.id ? { ...item, settings: { ...item.settings, midiDevice: device || undefined } } : item) })); }
+  function isValidInput(module: RackModule, portName: string) { const source = selectedOutput(); return !!source && !validateCable(patch(), cable(source.module, source.port, module.id, portName)); }
+  function cableDragStart(module: RackModule, portName: string, event: PointerEvent) {
+    if (event.button !== 0) return;
+    const origin = { x: event.clientX, y: event.clientY }; let dragging = false;
+    const move = (next: PointerEvent) => { if (!dragging && Math.hypot(next.clientX - origin.x, next.clientY - origin.y) > 4) { dragging = true; setSelectedOutput({ module: module.id, port: portName }); } };
+    const end = (next: PointerEvent) => { window.removeEventListener("pointermove", move); window.removeEventListener("pointerup", end); if (!dragging) return; next.preventDefault(); const target = document.elementFromPoint(next.clientX, next.clientY)?.closest<HTMLElement>("[data-port-key$=':input']"); const key = target?.dataset.portKey; if (!key) { setSelectedOutput(undefined); return; } const [targetModule, targetPort] = key.split(":"); const targetRackModule = patch().modules.find(({ id }) => id === targetModule); if (targetRackModule) port(targetRackModule, targetPort, "input"); };
+    window.addEventListener("pointermove", move); window.addEventListener("pointerup", end);
+  }
 
   function keyboardModule() { return patch().modules.find(({ type }) => type === "screen-keyboard"); }
   const computerKeys: Record<string, number> = { a: 60, s: 62, d: 64, f: 65, g: 67, h: 69, j: 71, k: 72, w: 61, e: 63, t: 66, y: 68, u: 70 };
@@ -102,24 +115,24 @@ export default function App() {
   }
 
   async function importPatch(file: File) {
-    try { const result = parsePatch(await file.text()); history.replace(result.patch); setPatch(result.patch); setDiagnostics(result.diagnostics); if (audioRunning()) audio.loadPatch(result.patch); }
+    try { const result = parsePatch(await file.text()); const next = history.commit(() => result.patch); setPatch(next); setDiagnostics(result.diagnostics); if (audioRunning()) audio.loadPatch(next); }
     catch (error) { setDiagnostics([error instanceof Error ? error.message : String(error)]); }
     fileInput.value = "";
   }
   function exportPatch() { const blob = new Blob([serializePatch(patch())], { type: "application/json" }); const anchor = document.createElement("a"); anchor.href = URL.createObjectURL(blob); anchor.download = `${patch().name.replace(/[^a-z0-9]+/gi, "-").replace(/^-|-$/g, "").toLowerCase() || "patch"}.rack.json`; anchor.click(); setTimeout(() => URL.revokeObjectURL(anchor.href)); }
-  async function newPatch() { if (!confirm("Create a new Patch? The current Patch is already autosaved.")) return; const next = createDefaultPatch(); history.replace(next); setPatch(next); setDiagnostics([]); await clearAutosave(); if (audioRunning()) audio.loadPatch(next); }
+  async function newPatch() { if (!confirm("Create a new Patch? The current Patch is already autosaved.")) return; const next = history.commit(() => createDefaultPatch()); setPatch(next); setDiagnostics([]); await clearAutosave(); if (audioRunning()) audio.loadPatch(next); }
 
   return <main class="app-shell">
     <header class="topbar">
       <div class="brand"><span class="brand-mark" aria-hidden="true">R</span><div><strong>Browser Rack</strong><small>{saved() ? "Autosaved" : "Saving…"}</small></div></div>
-      <label class="patch-name"><span class="sr-only">Patch name</span><input value={patch().name} onChange={(event) => commit((current) => ({ ...current, name: event.currentTarget.value }), false)} /></label>
+      <label class="patch-name"><span>Patch</span><input value={patch().name} onChange={(event) => commit((current) => ({ ...current, name: event.currentTarget.value }), false)} /></label>
       <nav class="patch-actions" aria-label="Patch actions">
         <button onClick={newPatch}>Reset Patch</button><button onClick={undo} disabled={!history.canUndo}>Undo</button><button onClick={redo} disabled={!history.canRedo}>Redo</button>
         <button onClick={exportPatch}>Export Patch</button><button onClick={() => fileInput.click()}>Import Patch</button><input ref={fileInput} class="sr-only" type="file" accept=".json,.rack.json,application/json" onChange={(event) => { const file = event.currentTarget.files?.[0]; if (file) void importPatch(file); }} />
       </nav>
       <div class="audio-actions">
         <div class="meter" classList={{ clipping: metrics().peak >= 0.98 }} aria-label={`Peak level ${Math.round(metrics().peak * 100)} percent`}><i style={{ width: `${Math.min(100, metrics().peak * 100)}%` }} /></div>
-        <span class="metric">CPU {Math.round(metrics().cpuLoad)}%</span><span class="metric">16 voices</span>
+        <span class="metric" data-testid="cpu-load">CPU {Math.round(metrics().cpuLoad)}%</span><span class="metric">16 voices</span><Show when={metrics().peak >= 0.98}><span class="clipping-status">Clipping</span></Show>
         <Show when={!audioRunning()} fallback={<span class="audio-live"><i /> Audio live</span>}><button class="primary-button" onClick={startAudio}>Start audio</button></Show>
         <button class="emergency-button" classList={{ active: muted() }} onClick={() => { const next = !muted(); setMuted(next); audio.setMuted(next); }}>{muted() ? "Restore audio" : "Emergency mute"}</button>
       </div>
@@ -131,7 +144,7 @@ export default function App() {
         <div ref={rackViewport} class="rack-viewport" onWheel={(event) => { if (event.ctrlKey || event.metaKey) { event.preventDefault(); zoom(event.deltaY > 0 ? -0.08 : 0.08); } }} onDragOver={(event) => { if (event.dataTransfer?.types.includes("application/x-rack-module")) event.preventDefault(); }} onDrop={(event) => { const type = event.dataTransfer?.getData("application/x-rack-module") as ModuleType; if (type) addModule(type, event.clientX, event.clientY); }}>
           <div class="rack-stage" style={{ transform: `translate(${patch().view.x}px, ${patch().view.y}px) scale(${patch().view.zoom})` }} onPointerDown={panRack} onClick={(event) => { if (event.target === event.currentTarget) setSelectedOutput(undefined); }}>
             <CableCanvas patch={patch()} selectedOutput={selectedOutput()} />
-            <For each={patch().modules}>{(module) => <ModulePanel module={module} connectedInputs={connectedInputs()} selectedOutput={selectedOutput()} onPort={port} onMove={move} onParameter={parameter} onRemove={remove} onMidi={midi} />}</For>
+            <For each={patch().modules}>{(module) => <ModulePanel module={module} connectedInputs={connectedInputs()} selectedOutput={selectedOutput()} midiDevices={midiDevices()} scope={scope()} isValidInput={isValidInput} onPort={port} onMove={move} onParameter={parameter} onRemove={remove} onMidi={midi} onMidiDevice={midiDevice} onCableDragStart={cableDragStart} />}</For>
           </div>
         </div>
         <Show when={selectedOutput()}>{(selection) => <div class="connection-hint">Choose an input Module Port for <strong>{selection().port}</strong>. Press Esc to cancel.</div>}</Show>
