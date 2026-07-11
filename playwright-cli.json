@@ -1,0 +1,12 @@
+{
+  "browser": {
+    "launchOptions": {
+      "headless": false,
+      "args": ["--autoplay-policy=no-user-gesture-required"]
+    },
+    "contextOptions": {
+      "ignoreHTTPSErrors": true,
+      "viewport": { "width": 1600, "height": 1000 }
+    }
+  }
+}

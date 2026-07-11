@@ -1,0 +1,34 @@
+{
+  "name": "browser-rack",
+  "version": "0.1.0",
+  "private": true,
+  "packageManager": "bun@1.3.14",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "preview": "vite preview --host 127.0.0.1 --port 4173",
+    "build:wasm": "wasm-pack build dsp --target web --out-dir pkg --release",
+    "build": "bun run build:wasm && vite build",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:visible": "bash scripts/visible-test.sh",
+    "check": "bun run typecheck && bun test && cargo test --workspace && bun run build",
+    "bench:dsp": "cargo test -p rack-dsp --release --test performance -- --nocapture"
+  },
+  "dependencies": {
+    "@solidjs/router": "^0.15.3",
+    "idb": "^8.0.3",
+    "solid-js": "^1.9.9"
+  },
+  "devDependencies": {
+    "@solidjs/testing-library": "^0.8.10",
+    "@testing-library/jest-dom": "^6.6.3",
+    "@vitejs/plugin-basic-ssl": "^2.1.0",
+    "jsdom": "^26.1.0",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5",
+    "vite-plugin-solid": "^2.11.6",
+    "vitest": "^3.2.4"
+  }
+}
