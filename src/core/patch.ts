@@ -57,7 +57,7 @@ export function createDefaultPatch(): Patch {
       cable("envelope", "out", "amplifier", "cv"),
       cable("amplifier", "out", "output", "left"),
     ],
-    view: { x: 20, y: 20, zoom: 0.85 },
+    view: { x: 20, y: 20, zoom: 0.7 },
     metadata: { createdAt: timestamp, updatedAt: timestamp },
   };
 }

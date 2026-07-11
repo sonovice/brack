@@ -357,6 +357,13 @@ struct ModuleState {
     stage: [u8; MAX_VOICES],
     delay: Signal,
     noise: u64,
+    noise_seed: u64,
+    noise_streams: [u64; MAX_VOICES],
+    scope_slot: usize,
+    biquad_x1: [f32; MAX_VOICES],
+    biquad_x2: [f32; MAX_VOICES],
+    biquad_y1: [f32; MAX_VOICES],
+    biquad_y2: [f32; MAX_VOICES],
 }
 
 #[derive(Clone, Debug)]
@@ -387,8 +394,8 @@ pub struct Engine {
     cpu_load: f32,
     dc_input: [f32; 2],
     dc_output: [f32; 2],
-    scope_a: [f32; 128],
-    scope_b: [f32; 128],
+    scope_a: Vec<f32>,
+    scope_b: Vec<f32>,
     scope_cursor: usize,
 }
 
@@ -407,8 +414,8 @@ impl Engine {
             cpu_load: 0.0,
             dc_input: [0.0; 2],
             dc_output: [0.0; 2],
-            scope_a: [0.0; 128],
-            scope_b: [0.0; 128],
+            scope_a: vec![0.0; 128],
+            scope_b: vec![0.0; 128],
             scope_cursor: 0,
         }
     }
@@ -418,6 +425,15 @@ impl Engine {
             return Err(GraphError::DuplicateModule(spec.id));
         }
         let index = self.modules.len();
+        let scope_slot = self
+            .modules
+            .iter()
+            .filter(|module| module.spec.kind == ModuleKind::Scope)
+            .count();
+        if spec.kind == ModuleKind::Scope && self.scope_a.len() < (scope_slot + 1) * 128 {
+            self.scope_a.resize((scope_slot + 1) * 128, 0.0);
+            self.scope_b.resize((scope_slot + 1) * 128, 0.0);
+        }
         if matches!(
             spec.kind,
             ModuleKind::MidiInput | ModuleKind::ScreenKeyboard
@@ -432,6 +448,8 @@ impl Engine {
             spec,
             state: ModuleState {
                 noise: (index as u64 + 1).wrapping_mul(0x9e3779b97f4a7c15),
+                noise_seed: u64::MAX,
+                scope_slot,
                 ..Default::default()
             },
         });
@@ -626,8 +644,38 @@ impl Engine {
             ModuleKind::Scope => {
                 let a = self.input(index, "a").value_for_voice(0, 1);
                 let b = self.input(index, "b").value_for_voice(0, 1);
-                self.scope_a[self.scope_cursor] = a;
-                self.scope_b[self.scope_cursor] = b;
+                let has_trigger = self.has_input(index, "trigger");
+                let trigger = if has_trigger {
+                    self.input(index, "trigger").value_for_voice(0, 1)
+                } else {
+                    a
+                };
+                let active = if has_trigger {
+                    trigger >= 5.0
+                } else {
+                    trigger >= 0.0
+                };
+                let previous = self.modules[index].state.gate[0];
+                let mode = param(&self.modules[index].spec, "mode").round() as u8;
+                let edge = (mode == 1 && active && !previous) || (mode == 2 && !active && previous);
+                if edge {
+                    self.modules[index].state.stage[0] = 128;
+                }
+                let slot = self.modules[index].state.scope_slot;
+                let write_position = if mode == 0 {
+                    Some(self.scope_cursor)
+                } else {
+                    let remaining = self.modules[index].state.stage[0];
+                    (remaining > 0).then_some(128 - remaining as usize)
+                };
+                if let Some(position) = write_position {
+                    self.scope_a[slot * 128 + position] = a;
+                    self.scope_b[slot * 128 + position] = b;
+                    if mode != 0 {
+                        self.modules[index].state.stage[0] -= 1;
+                    }
+                }
+                self.modules[index].state.gate[0] = active;
             }
             ModuleKind::AudioOutput | ModuleKind::Missing => {}
         }
@@ -685,11 +733,22 @@ impl Engine {
 
     fn render_noise(&mut self, index: usize) {
         let mut output = Signal::default();
+        let seed = param(&self.modules[index].spec, "seed").round().max(0.0) as u64;
+        if self.modules[index].state.noise_seed != seed {
+            self.modules[index].state.noise_seed = seed;
+            for voice in 0..MAX_VOICES {
+                let mixed = (seed + 1)
+                    .wrapping_add(voice as u64)
+                    .wrapping_mul(0x9e3779b97f4a7c15);
+                self.modules[index].state.noise_streams[voice] = mixed.max(1);
+                self.modules[index].state.secondary[voice] = 0.0;
+            }
+        }
         let channels = param(&self.modules[index].spec, "voices")
             .round()
             .clamp(1.0, 16.0) as usize;
         for voice in 0..channels {
-            let state = &mut self.modules[index].state.noise;
+            let state = &mut self.modules[index].state.noise_streams[voice];
             *state ^= *state << 13;
             *state ^= *state >> 7;
             *state ^= *state << 17;
@@ -876,27 +935,48 @@ impl Engine {
     fn render_eq(&mut self, index: usize) {
         let input = self.input(index, "in");
         let mut output = Signal::default();
+        let frequency =
+            param(&self.modules[index].spec, "mid-frequency").clamp(20.0, self.sample_rate * 0.45);
+        let gain_db = param(&self.modules[index].spec, "mid-gain").clamp(-24.0, 24.0);
+        let q = param(&self.modules[index].spec, "q").clamp(0.1, 10.0);
+        let omega = TAU * frequency / self.sample_rate;
+        let cosine = omega.cos();
+        let alpha = omega.sin() / (2.0 * q);
+        let amplitude = 10.0_f32.powf(gain_db / 40.0);
+        let a0 = 1.0 + alpha / amplitude;
+        let b0 = (1.0 + alpha * amplitude) / a0;
+        let b1 = -2.0 * cosine / a0;
+        let b2 = (1.0 - alpha * amplitude) / a0;
+        let a1 = -2.0 * cosine / a0;
+        let a2 = (1.0 - alpha / amplitude) / a0;
+        let low_gain = db_gain(param(&self.modules[index].spec, "low-gain"));
+        let high_gain = db_gain(param(&self.modules[index].spec, "high-gain"));
+        let low_alpha = (TAU * 200.0 / self.sample_rate).min(1.0);
+        let high_alpha = (TAU * 5_000.0 / self.sample_rate).min(1.0);
         for voice in 0..input.channels() {
             let x = input.value_for_voice(voice, input.channels());
-            let mid_frequency = param(&self.modules[index].spec, "mid-frequency")
-                .clamp(80.0, self.sample_rate * 0.4);
-            let low_alpha = (TAU * (mid_frequency * 0.25) / self.sample_rate).min(1.0);
-            let high_alpha = (TAU * (mid_frequency * 4.0).min(self.sample_rate * 0.45)
-                / self.sample_rate)
-                .min(1.0);
+            let mid = finite(
+                b0 * x
+                    + b1 * self.modules[index].state.biquad_x1[voice]
+                    + b2 * self.modules[index].state.biquad_x2[voice]
+                    - a1 * self.modules[index].state.biquad_y1[voice]
+                    - a2 * self.modules[index].state.biquad_y2[voice],
+            );
+            self.modules[index].state.biquad_x2[voice] = self.modules[index].state.biquad_x1[voice];
+            self.modules[index].state.biquad_x1[voice] = x;
+            self.modules[index].state.biquad_y2[voice] = self.modules[index].state.biquad_y1[voice];
+            self.modules[index].state.biquad_y1[voice] = mid;
+
             self.modules[index].state.phase[voice] +=
-                low_alpha * (x - self.modules[index].state.phase[voice]);
+                low_alpha * (mid - self.modules[index].state.phase[voice]);
             self.modules[index].state.secondary[voice] +=
-                high_alpha * (x - self.modules[index].state.secondary[voice]);
+                high_alpha * (mid - self.modules[index].state.secondary[voice]);
             let low = self.modules[index].state.phase[voice];
-            let high = x - self.modules[index].state.secondary[voice];
-            let mid = self.modules[index].state.secondary[voice] - low;
-            let low_gain = db_gain(param(&self.modules[index].spec, "low-gain"));
-            let high_gain = db_gain(param(&self.modules[index].spec, "high-gain"));
-            let q = param(&self.modules[index].spec, "q").clamp(0.1, 10.0);
-            let mid_gain =
-                1.0 + (db_gain(param(&self.modules[index].spec, "mid-gain")) - 1.0) * q.sqrt();
-            output.set(voice, low * low_gain + mid * mid_gain + high * high_gain);
+            let high = mid - self.modules[index].state.secondary[voice];
+            output.set(
+                voice,
+                finite(mid + low * (low_gain - 1.0) + high * (high_gain - 1.0)),
+            );
         }
         self.set_output(index, "out", output);
     }
@@ -965,22 +1045,26 @@ impl Engine {
             .round()
             .clamp(1.0, 4.0) as usize;
         let total = active_count.saturating_mul(octaves).max(1);
+        let mode = param(&self.modules[index].spec, "mode").round() as usize;
+        let sequence_length = if mode == 2 && total > 1 {
+            total * 2 - 2
+        } else {
+            total
+        };
         if tick && active_count > 0 {
             self.modules[index].state.secondary[0] =
-                (self.modules[index].state.secondary[0] + 1.0) % total as f32;
+                (self.modules[index].state.secondary[0] + 1.0) % sequence_length as f32;
         }
         self.modules[index].state.gate[0] = clock;
         let step = self.modules[index].state.secondary[0] as usize;
-        let mode = param(&self.modules[index].spec, "mode").round() as usize;
         let sequence_slot = match mode {
             1 => total - 1 - step % total,
             2 if total > 1 => {
-                let length = total * 2 - 2;
-                let position = step % length;
+                let position = step % sequence_length;
                 if position < total {
                     position
                 } else {
-                    length - position
+                    sequence_length - position
                 }
             }
             3 => {
@@ -1010,6 +1094,21 @@ impl Engine {
         let velocity = self
             .input(index, "velocity")
             .value_for_voice(slot, pitches.channels());
+        let gate_length = param(&self.modules[index].spec, "gate-length").clamp(0.05, 0.95);
+        let gate_active = if external_clock {
+            self.modules[index].state.phase[1] += 1.0;
+            if tick {
+                let period = self.modules[index].state.phase[1].max(1.0);
+                self.modules[index].state.phase[1] = 0.0;
+                self.modules[index].state.envelope[0] = period * gate_length;
+            }
+            let active = self.modules[index].state.envelope[0] > 0.0;
+            self.modules[index].state.envelope[0] =
+                (self.modules[index].state.envelope[0] - 1.0).max(0.0);
+            active
+        } else {
+            self.modules[index].state.phase[0] < gate_length
+        };
         self.set_output(
             index,
             "pitch",
@@ -1021,20 +1120,11 @@ impl Engine {
         self.set_output(
             index,
             "gate",
-            Signal::from_values(&[
-                if active_count > 0
-                    && if external_clock {
-                        clock
-                    } else {
-                        self.modules[index].state.phase[0]
-                            < param(&self.modules[index].spec, "gate-length").clamp(0.05, 0.95)
-                    }
-                {
-                    10.0
-                } else {
-                    0.0
-                },
-            ]),
+            Signal::from_values(&[if active_count > 0 && gate_active {
+                10.0
+            } else {
+                0.0
+            }]),
         );
         self.set_output(
             index,
@@ -1249,6 +1339,9 @@ impl WasmEngine {
     pub fn scope_b_ptr(&self) -> *const f32 {
         self.inner.scope_b.as_ptr()
     }
+    pub fn scope_count(&self) -> usize {
+        self.inner.scope_a.len() / 128
+    }
     pub fn peak(&self) -> f32 {
         self.inner.peak()
     }
@@ -1298,7 +1391,7 @@ fn defaults(kind: &ModuleKind) -> HashMap<String, f32> {
             ("pulse-width", 0.5),
             ("pulse-width-amount", 0.1),
         ],
-        ModuleKind::Noise => &[("color", 0.0), ("voices", 1.0)],
+        ModuleKind::Noise => &[("color", 0.0), ("voices", 1.0), ("seed", 1.0)],
         ModuleKind::Adsr => &[
             ("attack", 0.01),
             ("decay", 0.2),
@@ -1514,5 +1607,94 @@ mod tests {
         }
         let step = engine.modules[engine.index["arp"]].state.secondary[0];
         assert!(step > 0.0, "internal clock did not advance the Arpeggiator");
+    }
+
+    #[test]
+    fn arpeggiator_up_down_traverses_both_directions() {
+        let mut engine = Engine::new(48_000.0);
+        engine
+            .add_module(ModuleSpec::new("keys", ModuleKind::ScreenKeyboard))
+            .unwrap();
+        let mut arpeggiator = ModuleSpec::new("arp", ModuleKind::Arpeggiator);
+        arpeggiator.parameters.insert("rate".into(), 20.0);
+        arpeggiator.parameters.insert("mode".into(), 2.0);
+        engine.add_module(arpeggiator).unwrap();
+        engine
+            .connect(Cable::new("keys", "pitch", "arp", "pitch"))
+            .unwrap();
+        engine
+            .connect(Cable::new("keys", "gate", "arp", "gate"))
+            .unwrap();
+        for note in [60, 64, 67] {
+            engine
+                .midi(
+                    "keys",
+                    MidiMessage::NoteOn {
+                        note,
+                        velocity: 100,
+                    },
+                )
+                .unwrap();
+        }
+        let arp = engine.index["arp"];
+        let mut pitches = Vec::new();
+        for _ in 0..12_000 {
+            engine.render_quantum(1);
+            if engine.modules[arp].outputs["trigger"].values()[0] >= 5.0 {
+                pitches.push(engine.modules[arp].outputs["pitch"].values()[0]);
+                if pitches.len() == 4 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(pitches.len(), 4);
+        assert!(pitches[0] < pitches[1]);
+        assert!(pitches[1] > pitches[2]);
+        assert!(pitches[2] > pitches[3]);
+    }
+
+    #[test]
+    fn noise_streams_are_independent_and_repeatable_per_voice() {
+        let make_engine = || {
+            let mut engine = Engine::new(48_000.0);
+            let mut noise = ModuleSpec::new("noise", ModuleKind::Noise);
+            noise.parameters.insert("seed".into(), 42.0);
+            noise.parameters.insert("voices".into(), 2.0);
+            engine.add_module(noise).unwrap();
+            engine
+        };
+        let mut first = make_engine();
+        let mut second = make_engine();
+        first.render_quantum(1);
+        second.render_quantum(1);
+        let a = first.modules[first.index["noise"]].outputs["out"].values();
+        let b = second.modules[second.index["noise"]].outputs["out"].values();
+        assert_eq!(a, b);
+        assert_ne!(a[0], a[1]);
+    }
+
+    #[test]
+    fn scopes_write_to_independent_telemetry_slots() {
+        let mut engine = Engine::new(48_000.0);
+        engine
+            .add_module(ModuleSpec::new("vco", ModuleKind::Vco))
+            .unwrap();
+        engine
+            .add_module(ModuleSpec::new("lfo", ModuleKind::Lfo))
+            .unwrap();
+        engine
+            .add_module(ModuleSpec::new("scope-a", ModuleKind::Scope))
+            .unwrap();
+        engine
+            .add_module(ModuleSpec::new("scope-b", ModuleKind::Scope))
+            .unwrap();
+        engine
+            .connect(Cable::new("vco", "out", "scope-a", "a"))
+            .unwrap();
+        engine
+            .connect(Cable::new("lfo", "out", "scope-b", "a"))
+            .unwrap();
+        engine.render_quantum(128);
+        assert_ne!(&engine.scope_a[..128], &engine.scope_a[128..256]);
     }
 }

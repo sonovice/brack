@@ -17,6 +17,7 @@ class RackProcessor extends AudioWorkletProcessor {
   private scopeA?: Float32Array;
   private scopeB?: Float32Array;
   private quanta = 0;
+  private fadeSamples = 0;
 
   constructor(options?: { processorOptions?: { wasmModule?: WebAssembly.Module } }) {
     super();
@@ -32,7 +33,7 @@ class RackProcessor extends AudioWorkletProcessor {
     }
     this.port.onmessage = ({ data }: MessageEvent<WorkletCommand>) => {
       try {
-        if (data.type === "patch") { this.engine?.load_patch(data.patch); this.refreshViews(); }
+        if (data.type === "patch") { this.engine?.load_patch(data.patch); this.refreshViews(); this.fadeSamples = 128; }
         if (data.type === "parameter") this.engine?.set_parameter(data.module, data.parameter, data.value);
         if (data.type === "midi") this.engine?.midi(data.module, data.status, data.data1, data.data2);
         if (data.type === "mute") this.engine?.set_muted(data.muted);
@@ -51,6 +52,15 @@ class RackProcessor extends AudioWorkletProcessor {
     this.engine.render_quantum();
     left.set(this.left!);
     right.set(this.right!);
+    if (this.fadeSamples > 0) {
+      const start = 128 - this.fadeSamples;
+      for (let sample = 0; sample < left.length; sample++) {
+        const gain = Math.min(1, (start + sample) / 128);
+        left[sample] *= gain;
+        right[sample] *= gain;
+      }
+      this.fadeSamples = Math.max(0, this.fadeSamples - left.length);
+    }
     if (++this.quanta % 12 === 0) {
       this.port.postMessage({ type: "meter", peak: this.engine.peak(), cpuLoad: this.engine.cpu_load() });
       this.port.postMessage({ type: "scope", a: this.scopeA, b: this.scopeB });
@@ -62,8 +72,9 @@ class RackProcessor extends AudioWorkletProcessor {
     if (!this.engine || !this.wasm) return;
     this.left = new Float32Array(this.wasm.memory.buffer, this.engine.left_ptr(), 128);
     this.right = new Float32Array(this.wasm.memory.buffer, this.engine.right_ptr(), 128);
-    this.scopeA = new Float32Array(this.wasm.memory.buffer, this.engine.scope_a_ptr(), 128);
-    this.scopeB = new Float32Array(this.wasm.memory.buffer, this.engine.scope_b_ptr(), 128);
+    const scopeLength = Math.max(1, this.engine.scope_count()) * 128;
+    this.scopeA = new Float32Array(this.wasm.memory.buffer, this.engine.scope_a_ptr(), scopeLength);
+    this.scopeB = new Float32Array(this.wasm.memory.buffer, this.engine.scope_b_ptr(), scopeLength);
   }
 }
 

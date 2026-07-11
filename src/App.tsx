@@ -17,7 +17,8 @@ export default function App() {
   const [audioRunning, setAudioRunning] = createSignal(false);
   const [muted, setMuted] = createSignal(false);
   const [metrics, setMetrics] = createSignal<AudioMetrics>({ peak: 0, cpuLoad: 0 });
-  const [scope, setScope] = createSignal({ a: new Float32Array(128), b: new Float32Array(128) });
+  const emptyScope = { a: new Float32Array(128), b: new Float32Array(128) };
+  const [scopes, setScopes] = createSignal<Record<string, typeof emptyScope>>({});
   const [midiDevices, setMidiDevices] = createSignal<MidiDevice[]>([]);
   const [diagnostics, setDiagnostics] = createSignal<string[]>([]);
   const [saved, setSaved] = createSignal(true);
@@ -26,7 +27,14 @@ export default function App() {
   let rackViewport!: HTMLDivElement;
 
   audio.onMetrics = setMetrics;
-  audio.onScope = (a, b) => setScope({ a: new Float32Array(a), b: new Float32Array(b) });
+  audio.onScope = (a, b) => {
+    const next: Record<string, typeof emptyScope> = {};
+    patch().modules.filter(({ type }) => type === "scope").forEach((module, index) => {
+      const start = index * 128;
+      next[module.id] = { a: new Float32Array(a.slice(start, start + 128)), b: new Float32Array(b.slice(start, start + 128)) };
+    });
+    setScopes(next);
+  };
   audio.onMidiDevices = setMidiDevices;
   audio.onError = (message) => setDiagnostics((current) => [message, ...current].slice(0, 4));
   const connectedInputs = createMemo(() => new Set(patch().cables.map(({ targetModule, targetPort }) => `${targetModule}:${targetPort}`)));
@@ -92,7 +100,7 @@ export default function App() {
   }
 
   function keyboardModule() { return patch().modules.find(({ type }) => type === "screen-keyboard"); }
-  const computerKeys: Record<string, number> = { a: 60, s: 62, d: 64, f: 65, g: 67, h: 69, j: 71, k: 72, w: 61, e: 63, t: 66, y: 68, u: 70 };
+  const computerKeys: Record<string, number> = { a: 60, w: 61, s: 62, e: 63, d: 64, f: 65, t: 66, g: 67, y: 68, h: 69, u: 70, j: 71, k: 72, o: 73, l: 74, p: 75 };
   const held = new Set<string>();
   function keydown(event: KeyboardEvent) {
     if ((event.target as HTMLElement)?.matches("input, select, textarea") || event.metaKey || event.ctrlKey || event.repeat) return;
@@ -144,7 +152,7 @@ export default function App() {
         <div ref={rackViewport} class="rack-viewport" onWheel={(event) => { if (event.ctrlKey || event.metaKey) { event.preventDefault(); zoom(event.deltaY > 0 ? -0.08 : 0.08); } }} onDragOver={(event) => { if (event.dataTransfer?.types.includes("application/x-rack-module")) event.preventDefault(); }} onDrop={(event) => { const type = event.dataTransfer?.getData("application/x-rack-module") as ModuleType; if (type) addModule(type, event.clientX, event.clientY); }}>
           <div class="rack-stage" style={{ transform: `translate(${patch().view.x}px, ${patch().view.y}px) scale(${patch().view.zoom})` }} onPointerDown={panRack} onClick={(event) => { if (event.target === event.currentTarget) setSelectedOutput(undefined); }}>
             <CableCanvas patch={patch()} selectedOutput={selectedOutput()} />
-            <For each={patch().modules}>{(module) => <ModulePanel module={module} connectedInputs={connectedInputs()} selectedOutput={selectedOutput()} midiDevices={midiDevices()} scope={scope()} isValidInput={isValidInput} onPort={port} onMove={move} onParameter={parameter} onRemove={remove} onMidi={midi} onMidiDevice={midiDevice} onCableDragStart={cableDragStart} />}</For>
+            <For each={patch().modules}>{(module) => <ModulePanel module={module} connectedInputs={connectedInputs()} selectedOutput={selectedOutput()} midiDevices={midiDevices()} scope={scopes()[module.id] ?? emptyScope} isValidInput={isValidInput} onPort={port} onMove={move} onParameter={parameter} onRemove={remove} onMidi={midi} onMidiDevice={midiDevice} onCableDragStart={cableDragStart} />}</For>
           </div>
         </div>
         <Show when={selectedOutput()}>{(selection) => <div class="connection-hint">Choose an input Module Port for <strong>{selection().port}</strong>. Press Esc to cancel.</div>}</Show>
